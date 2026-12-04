@@ -103,7 +103,17 @@ pub struct Entry<'a> {
     measured: bool,
 }
 
+impl Top {
+    /// Flows grouped by owning app, for the overview leaderboard.
+    pub fn apps(session: bool) -> Self {
+        Self { group: Group::Process, session, ..Self::default() }
+    }
+}
+
 impl Entry<'_> {
+    /// How many connections this entry combines.
+    pub fn connections(&self) -> usize { self.flows.len() }
+
     /// The owning process, shown beside a single connection.
     pub fn hint(&self) -> &str {
         match self.key {
@@ -162,7 +172,7 @@ impl Top {
     }
 
     fn covers_loopback(&self, snapshot: &Snapshot) -> bool {
-        self.include_loopback || snapshot.interfaces.iter().all(|iface| iface.name == "lo")
+        self.include_loopback || snapshot.interfaces.iter().all(|iface| crate::collector::is_loopback(&iface.name))
     }
 
     pub fn entries<'a>(&self, snapshot: &'a Snapshot) -> Vec<Entry<'a>> {
@@ -215,7 +225,7 @@ impl Top {
         }
         let entries = self.entries(snapshot);
         let meta = format!("{} {}", entries.len(), self.group.label());
-        let mut inner = panel(cv, area, "Flows · TCP", &meta, MAGENTA);
+        let mut inner = panel(cv, area, if cfg!(target_os = "macos") { "Flows · TCP + QUIC" } else { "Flows · TCP" }, &meta, MAGENTA);
         if inner.is_empty() {
             return None;
         }

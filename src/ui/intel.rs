@@ -57,12 +57,21 @@ pub struct Event {
     pub text: String,
 }
 
+/// Linux counts retransmitted segments; macOS uses nettop's re-tx counter,
+/// whose unit nettop does not document.
+fn retransmit_counter(snapshot: &Snapshot) -> Option<(u64, bool)> {
+    snapshot.stats.get("Tcp.RetransSegs").map(|v| (*v, false))
+        .or_else(|| snapshot.stats.get("nettop.TcpReTx").map(|v| (*v, true)))
+}
+
 #[derive(Default)]
 pub struct Intel {
     pub links: BTreeMap<String, Link>,
     pub rtt_ms: VecDeque<f64>,
     pub retransmits: VecDeque<f64>,
     last_retransmits: Option<u64>,
+    /// True when the counter is nettop's re-tx (macOS) rather than kernel segments.
+    pub retransmit_nettop: bool,
     peers: HashSet<String>,
     listeners: HashSet<String>,
     pub events: VecDeque<Event>,
@@ -77,7 +86,7 @@ impl Intel {
                 link.last = counters(iface);
             }
         }
-        self.last_retransmits = snapshot.stats.get("Tcp.RetransSegs").copied();
+        self.last_retransmits = retransmit_counter(snapshot).map(|(value, _)| value);
     }
 
     pub fn record(&mut self, snapshot: &Snapshot) {
@@ -89,7 +98,9 @@ impl Intel {
         let mean = rtts.iter().sum::<f64>() / rtts.len().max(1) as f64;
         append_sample(&mut self.rtt_ms, mean);
 
-        let total = snapshot.stats.get("Tcp.RetransSegs").copied();
+        let counter = retransmit_counter(snapshot);
+        self.retransmit_nettop = counter.is_some_and(|(_, nettop)| nettop);
+        let total = counter.map(|(value, _)| value);
         let delta = match (total, self.last_retransmits) {
             (Some(now), Some(before)) => now.saturating_sub(before),
             _ => 0,

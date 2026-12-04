@@ -72,7 +72,7 @@ try:
     assert len(inks) >= 8, inks
     assert "↓ DOWNLOAD".encode() in first and "↑ UPLOAD".encode() in first
     assert "Traffic · all links".encode() in first
-    assert "Top flows".encode() in first
+    assert "Top apps".encode() in first
 
     for key, caption in [(b"2", "mtu"), (b"3", "Socket table"), (b"4", "IPv4 routes")]:
         os.write(master, key)
@@ -133,7 +133,13 @@ try:
     os.write(master, b"q")
     read_until(b"\x1b[?1049l")
     assert process.wait(timeout=3) == 0
-    assert termios.tcgetattr(slave) == initial_mode
+    restored = termios.tcgetattr(slave)
+    # macOS stty sets the transient PENDIN ("reprint pending input") bit when
+    # it restores a saved mode; it is not a leftover setting.
+    pendin = getattr(termios, "PENDIN", 0)
+    restored[3] &= ~pendin
+    initial_mode[3] &= ~pendin
+    assert restored == initial_mode
 finally:
     if process.poll() is None:
         os.write(master, b"\x03")

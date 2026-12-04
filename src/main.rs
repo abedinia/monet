@@ -2,6 +2,7 @@ mod collector;
 mod flows;
 mod inet_diag;
 mod json;
+mod macos;
 mod ui;
 
 use std::{env, process, thread, time::Duration};

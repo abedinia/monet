@@ -125,6 +125,14 @@ impl Tracker {
         FlowSnapshot { entries: self.tracked.values().cloned().collect(), error }
     }
 
+    /// Feeds samples gathered elsewhere (nettop on macOS) through the same
+    /// rate and session accounting as the Linux socket diagnostics.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn ingest(&mut self, samples: Vec<TcpSample>, connections: &[Connection]) -> FlowSnapshot {
+        self.update(samples, connections, Instant::now());
+        FlowSnapshot { entries: self.tracked.values().cloned().collect(), error: None }
+    }
+
     fn update(&mut self, samples: Vec<TcpSample>, connections: &[Connection], now: Instant) {
         let owners: HashMap<_, _> = connections.iter()
             .filter(|row| row.inode != 0 && row.process.is_some())

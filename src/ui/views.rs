@@ -199,7 +199,11 @@ impl App {
             let now = rtts.last().copied().unwrap_or_default();
             let value = if now > 0.0 { format!("{now:.1}") } else { "--".into() };
             let retransmits = self.intel.retransmits.back().copied().unwrap_or_default();
-            let caption = format!("{retransmits:.0} retransmits last sample");
+            let caption = if self.intel.retransmit_nettop {
+                format!("{retransmits:.0} re-tx last sample")
+            } else {
+                format!("{retransmits:.0} retransmits last sample")
+            };
             let color = if now >= 150.0 { AMBER } else { LIME };
             hero(cv, d, "◷ TCP RTT", "mean", &value, "ms", color, &caption, &rtts, self.braille);
         } else {
@@ -271,35 +275,59 @@ impl App {
         split_bar(cv, footer.x, footer.y, footer.w, ("TCP", counts.tcp, CYAN), ("UDP", counts.udp, MAGENTA));
     }
 
+    /// The apps moving the most data right now, or over the session when
+    /// everything is idle, each with download and upload meters.
     fn top_panel(&self, cv: &mut Canvas, area: Rect) {
-        let inner = panel(cv, area, "Top flows", "5 for more", MAGENTA);
+        let mut session = false;
+        let mut entries = Top::apps(false).entries(&self.snapshot);
+        entries.retain(|entry| entry.down + entry.up > 0.0);
+        if entries.is_empty() {
+            session = true;
+            entries = Top::apps(true).entries(&self.snapshot);
+        }
+        let meta = if session { "session · 5 for more" } else { "live · 5 for more" };
+        let inner = panel(cv, area, "Top apps", meta, MAGENTA);
         if inner.is_empty() {
             return;
         }
-        if self.snapshot.traffic.error.is_some() {
-            cv.text(inner.x, inner.y, "TCP counters unavailable", ink(AMBER), inner.w);
-            cv.text(inner.x, inner.y + 1, "press 5 for details", ink(MUTED), inner.w);
-            return;
-        }
-        let options = Top::default();
-        let entries = options.entries(&self.snapshot);
-        let busy: Vec<_> = entries.iter().filter(|entry| entry.down + entry.up > 0.0).take(inner.h).collect();
-        if busy.is_empty() {
-            cv.text_center(inner, inner.y + inner.h / 2, "no TCP transfers right now", ink(MUTED));
-            return;
-        }
-        let values_w = 26.min(inner.w / 2);
-        for (index, entry) in busy.iter().enumerate() {
-            let y = inner.y + index;
-            let name_w = inner.w - values_w - 1;
-            let used = cv.text(inner.x, y, &clip(&entry.label, name_w), ink(TEXT), name_w);
-            let hint = entry.hint();
-            if !hint.is_empty() && used + 3 < name_w {
-                cv.text(inner.x + used + 1, y, &clip(hint, name_w - used - 1), ink(VIOLET), name_w - used - 1);
+        if let Some(error) = &self.snapshot.traffic.error {
+            cv.text(inner.x, inner.y, "Per-app counters unavailable", ink(AMBER), inner.w);
+            for (index, line) in wrap(error, inner.w).iter().enumerate().take(inner.h.saturating_sub(1)) {
+                cv.text(inner.x, inner.y + 1 + index, line, ink(MUTED), inner.w);
             }
-            let x = inner.right() - values_w;
-            cv.text(x, y, &format!("↓ {}", rate(entry.down)), ink(CYAN), values_w / 2);
-            cv.text(x + values_w / 2, y, &format!("↑ {}", rate(entry.up)), ink(MAGENTA), values_w - values_w / 2);
+            return;
+        }
+        if entries.is_empty() {
+            cv.text_center(inner, inner.y + inner.h / 2, "no app traffic yet", ink(MUTED));
+            return;
+        }
+        let format = |value: f64| if session { bytes(value) } else { rate(value) };
+        let top_down = entries.iter().map(|e| e.down).fold(0.0, f64::max).max(1.0);
+        let top_up = entries.iter().map(|e| e.up).fold(0.0, f64::max).max(1.0);
+        // name │ ↓ value meter │ ↑ value meter
+        let name_w = (inner.w * 30 / 100).clamp(10, 26);
+        let value_w = 14;
+        let half = inner.w.saturating_sub(name_w + 2) / 2;
+        let meter_w = half.saturating_sub(value_w + 1);
+        for (rank, entry) in entries.iter().take(inner.h).enumerate() {
+            let y = inner.y + rank;
+            let hue = spectrum(rank as f32 / 7.0 * 0.66);
+            cv.put(inner.x, y, '●', ink(hue));
+            let label = if entry.connections() > 1 { format!("{} ×{}", entry.label, entry.connections()) } else { entry.label.clone() };
+            let name_room = name_w.saturating_sub(2);
+            let used = cv.text(inner.x + 2, y, &clip(&entry.label, name_room), ink(WHITE).bold(), name_room);
+            if label.len() > entry.label.len() && used + 4 <= name_room {
+                cv.text(inner.x + 2 + used, y, &label[entry.label.len()..], ink(MUTED), name_room - used);
+            }
+            let mut x = inner.x + name_w + 1;
+            for (value, top, color, arrow) in [(entry.down, top_down, CYAN, "↓"), (entry.up, top_up, MAGENTA, "↑")] {
+                let text = format!("{arrow} {}", format(value));
+                cv.text(x, y, &text, ink(if value > 0.0 { color } else { MUTED }), value_w);
+                if meter_w >= 4 {
+                    meter(cv, x + value_w, y, meter_w.saturating_sub(1), value / top, fade(color, 0.35), glow(color));
+                }
+                x += half;
+            }
         }
     }
 
@@ -584,7 +612,7 @@ impl App {
             let per_row = (body.w.saturating_sub(4) / 34).max(1);
             let rows = stats.len().div_ceil(per_row);
             page.add(rows + 2, move |cv, area| {
-                let inner = panel(cv, area, "Kernel protocol counters", &format!("{}", stats.len()), VIOLET);
+                let inner = panel(cv, area, if cfg!(target_os = "macos") { "Protocol counters · this session" } else { "Kernel protocol counters" }, &format!("{}", stats.len()), VIOLET);
                 let cell_w = inner.w / per_row;
                 for (index, (name, value)) in stats.iter().enumerate() {
                     let (column, row) = (index / rows, index % rows);
@@ -694,13 +722,18 @@ impl App {
         let snapshot = &self.snapshot;
         let rtt: Vec<f64> = self.intel.rtt_ms.iter().copied().collect();
         let retransmits: Vec<f64> = self.intel.retransmits.iter().copied().collect();
+        let retransmit_nettop = self.intel.retransmit_nettop;
         let (interval, braille) = (self.interval, self.braille);
         let mut page = Page::new(body.w);
 
         page.pair(9, move |cv, area| {
             chart_panel(cv, area, &Chart { title: "Mean TCP round-trip", values: &rtt, color: LIME, format: |v| format!("{v:.1} ms"), empty: "no RTT samples", floating: false }, interval, braille);
         }, move |cv, area| {
-            chart_panel(cv, area, &Chart { title: "Retransmits per sample", values: &retransmits, color: AMBER, format: |v| format!("{v:.0}"), empty: "no retransmits", floating: false }, interval, braille);
+            if retransmit_nettop {
+                chart_panel(cv, area, &Chart { title: "TCP re-tx per sample · nettop", values: &retransmits, color: AMBER, format: |v| format!("{v:.0}"), empty: "no retransmits", floating: false }, interval, braille);
+            } else {
+                chart_panel(cv, area, &Chart { title: "Retransmits per sample", values: &retransmits, color: AMBER, format: |v| format!("{v:.0}"), empty: "no retransmits", floating: false }, interval, braille);
+            }
         });
 
         page.pair(8, move |cv, area| {

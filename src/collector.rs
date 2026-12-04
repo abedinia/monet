@@ -44,6 +44,23 @@ pub struct Snapshot {
 #[derive(Clone)]
 pub struct Point { pub timestamp: u64, pub rx: f64, pub tx: f64 }
 
+/// Loopback is "lo" on Linux and "lo0" on macOS.
+pub fn is_loopback(name: &str) -> bool { name == "lo" || name == "lo0" }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn socket_counts(connections: &[Connection]) -> SocketCounts {
+    let mut sockets = SocketCounts::default();
+    for connection in connections {
+        if connection.protocol.starts_with("TCP") { sockets.tcp += 1; } else { sockets.udp += 1; }
+        match connection.state.as_str() {
+            "ESTABLISHED" => sockets.established += 1,
+            "LISTEN" => sockets.listening += 1,
+            _ => {}
+        }
+    }
+    sockets
+}
+
 fn num(value: f64) -> String { if value.is_finite() { format!("{value:.2}") } else { "0".into() } }
 fn counter_rate(current: u64, previous: u64, elapsed: f64) -> f64 {
     current.saturating_sub(previous) as f64 / elapsed.max(0.001)
@@ -92,13 +109,20 @@ pub struct Collector {
     previous: HashMap<String, Counters>, last: Instant, start: Instant,
     history: VecDeque<Point>, owners: HashMap<u64, (u32, String)>, last_owners: Instant,
     tracker: Tracker,
+    /// Per-connection nettop re-tx counters at the last sample, and their running sum (macOS).
+    #[allow(dead_code)] retransmit_marks: HashMap<u64, u64>,
+    #[allow(dead_code)] retransmit_total: u64,
+    /// Process id to app name, refreshed every few seconds (macOS).
+    #[allow(dead_code)] apps: HashMap<u32, String>,
+    #[allow(dead_code)] apps_refreshed: Instant,
 }
 
 impl Collector {
     pub fn new() -> Self {
         Self { previous: HashMap::new(), last: Instant::now(), start: Instant::now(),
             history: VecDeque::new(), owners: HashMap::new(), last_owners: Instant::now() - std::time::Duration::from_secs(10),
-            tracker: Tracker::default() }
+            tracker: Tracker::default(), retransmit_marks: HashMap::new(), retransmit_total: 0,
+            apps: HashMap::new(), apps_refreshed: Instant::now() - std::time::Duration::from_secs(60) }
     }
 
     pub fn reset_flow_baseline(&mut self) { self.tracker.reset_baseline(); }
@@ -170,8 +194,8 @@ impl Collector {
         let traffic = self.tracker.sample(&connections);
         connections.truncate(2000);
         if connection_count > connections.len() { warnings.push("Connection table limited to 2,000 sockets; total count includes all sockets.".into()); }
-        if !interfaces.iter().any(|i| i.name != "lo") { warnings.push("Only loopback is visible. Run Monet directly on the host to monitor its network interfaces.".into()); }
-        let (rx, tx) = interfaces.iter().filter(|i| i.name != "lo").fold((0.0,0.0), |(r,t), i| (r+i.rx_rate, t+i.tx_rate));
+        if !interfaces.iter().any(|i| !is_loopback(&i.name)) { warnings.push("Only loopback is visible. Run Monet directly on the host to monitor its network interfaces.".into()); }
+        let (rx, tx) = interfaces.iter().filter(|i| !is_loopback(&i.name)).fold((0.0,0.0), |(r,t), i| (r+i.rx_rate, t+i.tx_rate));
         self.history.push_back(Point { timestamp, rx, tx });
         while self.history.len() > 300 { self.history.pop_front(); }
         let mut read_source = |path: &str| fs::read_to_string(path).unwrap_or_else(|e| {
@@ -191,56 +215,103 @@ impl Collector {
 
     #[cfg(target_os = "macos")]
     fn sample_macos(&mut self) -> Snapshot {
+        use crate::macos;
         let now = Instant::now();
         let elapsed = now.duration_since(self.last).as_secs_f64().max(0.001);
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let mut warnings = Vec::new();
-        let counters = mac_interface_counters(&mut warnings);
-        let addresses = mac_interface_addresses();
+        // -n matters: without it netstat resolves every address and takes seconds.
+        let links = macos::parse_netstat_links(&command_lines("netstat", &["-ibdn"], &mut warnings).join("\n"));
+        let details = macos::parse_ifconfig(&command_text("ifconfig", &["-a"], ""));
+        let route_rows = macos::parse_routes(&command_lines("netstat", &["-rn", "-f", "inet"], &mut warnings).join("\n"));
         let mut interfaces = Vec::new();
-        for (name, counters) in counters {
+        let mut hidden_mac = false;
+        for (name, (counters, netstat_mtu, netstat_mac)) in links {
+            let info = details.get(&name).cloned().unwrap_or_default();
+            // Dormant virtual and spare ports would otherwise fill the view.
+            if counters.rx == 0 && counters.tx == 0 && info.state != "up" { continue; }
+            // Idle tunnels and peer-to-peer links (utun, awdl, llw) with no
+            // IPv4 address and almost no traffic are noise too.
+            let has_ipv4 = info.addresses.iter().any(|a| a.parse::<Ipv4Addr>().is_ok());
+            if !is_loopback(&name) && !has_ipv4 && counters.rx.saturating_add(counters.tx) < 256 * 1024 { continue; }
             let old = self.previous.get(&name);
             let rate = |new: u64, old: u64| counter_rate(new, old, elapsed);
             let (rx_rate, tx_rate, rx_pps, tx_pps) = match old {
                 Some(old) => (rate(counters.rx, old.rx), rate(counters.tx, old.tx), rate(counters.rx_packets, old.rx_packets), rate(counters.tx_packets, old.tx_packets)),
                 None => (0.0, 0.0, 0.0, 0.0),
             };
-            let details = mac_interface_details(&name);
+            let mac = [info.mac.as_str(), netstat_mac.as_str()].into_iter()
+                .find(|mac| !mac.is_empty() && !macos::redacted_mac(mac)).unwrap_or("").to_string();
+            hidden_mac |= mac.is_empty() && (macos::redacted_mac(&info.mac) || macos::redacted_mac(&netstat_mac));
             interfaces.push(Interface {
                 name: name.clone(),
-                state: details.state,
-                mac: details.mac,
-                mtu: details.mtu,
-                speed_mbps: None,
-                addresses: addresses.get(&name).cloned().unwrap_or_default(),
-                counters,
-                rx_rate,
-                tx_rate,
-                rx_pps,
-                tx_pps,
+                state: if is_loopback(&name) { "up".into() } else { info.state },
+                mac,
+                mtu: if info.mtu.is_empty() { netstat_mtu } else { info.mtu },
+                speed_mbps: info.speed_mbps,
+                addresses: info.addresses,
+                counters, rx_rate, tx_rate, rx_pps, tx_pps,
             });
+        }
+        if hidden_mac {
+            warnings.push("macOS hides hardware addresses from this process; MAC fields are left blank.".into());
         }
         self.previous = interfaces.iter().map(|i| (i.name.clone(), i.counters.clone())).collect();
         self.last = now;
-        let mut connections = mac_connections(&mut warnings);
+
+        // nettop reports every socket with its owner, byte counters and RTT.
+        let nettop = command_lines("nettop", &["-L", "1", "-x", "-n", "-J", "interface,state,bytes_in,bytes_out,re-tx,rtt_avg"], &mut warnings).join("\n");
+        let mut sockets = macos::parse_nettop(&nettop);
+        // nettop clips names; resolve each owner to its app instead.
+        let unknown = sockets.iter().any(|s| s.pid != 0 && !self.apps.contains_key(&s.pid));
+        if self.apps_refreshed.elapsed().as_secs() >= 5 || (unknown && self.apps_refreshed.elapsed().as_millis() >= 1000) {
+            self.apps = macos::parse_ps(&command_text("ps", &["-axo", "pid=,comm="], "")).into_iter()
+                .map(|(pid, path)| (pid, macos::app_name(&path))).collect();
+            self.apps_refreshed = Instant::now();
+        }
+        for socket in &mut sockets {
+            if let Some(name) = self.apps.get(&socket.pid) { socket.process.clone_from(name); }
+        }
+        let mut connections: Vec<Connection> = sockets.iter().map(macos::NettopSocket::connection).collect();
+        let traffic = if sockets.is_empty() {
+            connections = mac_connections(&mut warnings);
+            self.tracker.reset_baseline();
+            FlowSnapshot { entries: Vec::new(), error: Some("nettop returned no sockets, so per-connection counters are unavailable.".into()) }
+        } else {
+            // nettop's per-connection re-tx counter, summed from each connection's growth.
+            let mut seen = HashMap::with_capacity(sockets.len());
+            for socket in sockets.iter().filter(|s| s.is_tcp()) {
+                let id = socket.id();
+                if let Some(old) = self.retransmit_marks.get(&id) {
+                    self.retransmit_total += socket.retransmitted.saturating_sub(*old);
+                }
+                seen.insert(id, socket.retransmitted);
+            }
+            self.retransmit_marks = seen;
+            self.tracker.ingest(sockets.iter().filter_map(macos::NettopSocket::sample).collect(), &connections)
+        };
         connections.sort_by(|a, b| a.state.cmp(&b.state).then(a.local.cmp(&b.local)));
         let connection_count = connections.len();
-        let mut sockets = SocketCounts::default();
-        for connection in &connections {
-            if connection.protocol.starts_with("TCP") { sockets.tcp += 1; } else { sockets.udp += 1; }
-            match connection.state.as_str() {
-                "ESTABLISHED" => sockets.established += 1,
-                "LISTEN" => sockets.listening += 1,
-                _ => {}
-            }
-        }
-        let traffic = FlowSnapshot { entries: Vec::new(), error: Some("Per-connection TCP counters are unavailable on macOS.".into()) };
-        let (rx, tx) = interfaces.iter().filter(|i| i.name != "lo0").fold((0.0, 0.0), |(rx, tx), i| (rx + i.rx_rate, tx + i.tx_rate));
+        let sockets = socket_counts(&connections);
+
+        // Count only the links that carry the default route, so tunnels and
+        // bridges do not count the same bytes twice.
+        let gateways = macos::uplinks(&route_rows);
+        let uplinks: Vec<&Interface> = interfaces.iter().filter(|i| gateways.contains(&i.name)).collect();
+        let (rx, tx) = if uplinks.is_empty() {
+            interfaces.iter().filter(|i| !is_loopback(&i.name)).fold((0.0, 0.0), |(rx, tx), i| (rx + i.rx_rate, tx + i.tx_rate))
+        } else {
+            uplinks.iter().fold((0.0, 0.0), |(rx, tx), i| (rx + i.rx_rate, tx + i.tx_rate))
+        };
         self.history.push_back(Point { timestamp, rx, tx });
         while self.history.len() > 300 { self.history.pop_front(); }
         if interfaces.is_empty() { warnings.push("No network interfaces were reported by netstat.".into()); }
         connections.truncate(2000);
         if connection_count > connections.len() { warnings.push("Connection table limited to 2,000 sockets; total count includes all sockets.".into()); }
+        let mut stats = BTreeMap::new();
+        if !self.retransmit_marks.is_empty() {
+            stats.insert("nettop.TcpReTx".into(), self.retransmit_total);
+        }
         Snapshot {
             timestamp,
             uptime: self.start.elapsed().as_secs(),
@@ -248,12 +319,12 @@ impl Collector {
             hostname: command_text("hostname", &[], "unknown"),
             interfaces,
             connections,
-            routes: mac_routes(&mut warnings),
+            routes: route_rows.into_iter().map(|(iface, destination, gateway, _)| (iface, destination, gateway, 0)).collect(),
             dns: fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines().filter_map(|line| {
                 let mut fields = line.split_whitespace();
                 if fields.next() == Some("nameserver") { fields.next().map(str::to_string) } else { None }
             }).collect(),
-            stats: BTreeMap::new(),
+            stats,
             warnings,
             history: self.history.clone(),
             connection_count,
@@ -285,62 +356,6 @@ fn command_lines(program: &str, args: &[&str], warnings: &mut Vec<String>) -> Ve
             Vec::new()
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn mac_interface_counters(warnings: &mut Vec<String>) -> BTreeMap<String, Counters> {
-    let mut result = BTreeMap::new();
-    for line in command_lines("netstat", &["-ib"], warnings) {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 10 || fields[2] != "<Link#1>" && !fields[2].starts_with("<Link#") { continue; }
-        let Ok(mtu) = fields[1].parse::<u64>() else { continue; };
-        if mtu == 0 { continue; }
-        let values: Option<Vec<u64>> = fields[4..10].iter().map(|value| value.parse().ok()).collect();
-        let Some(values) = values else { continue; };
-        let counters = Counters {
-            rx_packets: values[0], rx_errors: values[1], rx: values[2],
-            tx_packets: values[3], tx_errors: values[4], tx: values[5],
-            ..Counters::default()
-        };
-        result.entry(fields[0].to_string()).and_modify(|old: &mut Counters| {
-            old.rx = old.rx.max(counters.rx);
-            old.tx = old.tx.max(counters.tx);
-            old.rx_packets = old.rx_packets.max(counters.rx_packets);
-            old.tx_packets = old.tx_packets.max(counters.tx_packets);
-            old.rx_errors = old.rx_errors.max(counters.rx_errors);
-            old.tx_errors = old.tx_errors.max(counters.tx_errors);
-        }).or_insert(counters);
-    }
-    result
-}
-
-#[cfg(target_os = "macos")]
-struct MacInterfaceDetails { state: String, mac: String, mtu: String }
-
-#[cfg(target_os = "macos")]
-fn mac_interface_details(name: &str) -> MacInterfaceDetails {
-    let output = command_text("ifconfig", &[name], "");
-    let state = if output.lines().any(|line| line.contains("status: active")) { "up" } else { "down" };
-    let mac = output.lines().find_map(|line| line.trim().strip_prefix("ether ").and_then(|value| value.split_whitespace().next())).unwrap_or("");
-    let mtu = output.lines().next().and_then(|line| line.split_whitespace().find_map(|field| field.strip_prefix("mtu "))).unwrap_or("");
-    MacInterfaceDetails { state: state.into(), mac: mac.into(), mtu: mtu.into() }
-}
-
-#[cfg(target_os = "macos")]
-fn mac_interface_addresses() -> HashMap<String, Vec<String>> {
-    let mut result: HashMap<String, Vec<String>> = HashMap::new();
-    let mut current = None;
-    for line in command_text("ifconfig", &["-a"], "").lines() {
-        if line.chars().next().is_some_and(|character| !character.is_whitespace()) {
-            current = line.split(':').next().map(str::to_string);
-        }
-        let Some(name) = current.as_ref() else { continue; };
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if let Some(index) = fields.iter().position(|field| *field == "inet" || *field == "inet6") {
-            if let Some(address) = fields.get(index + 1) { result.entry(name.clone()).or_default().push(address.trim_end_matches('%').to_string()); }
-        }
-    }
-    result
 }
 
 #[cfg(target_os = "macos")]
@@ -376,16 +391,6 @@ fn mac_connections(warnings: &mut Vec<String>) -> Vec<Connection> {
         });
     }
     connections
-}
-
-#[cfg(target_os = "macos")]
-fn mac_routes(warnings: &mut Vec<String>) -> Vec<(String, String, String, u64)> {
-    command_lines("netstat", &["-rn", "-f", "inet"], warnings).into_iter().filter_map(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 4 || fields[0] == "Destination" || fields[0] == "Routing" { return None; }
-        let destination = if fields[0] == "default" { "0.0.0.0/0".into() } else { fields[0].into() };
-        Some((fields.last()?.to_string(), destination, fields[1].into(), 0))
-    }).collect()
 }
 
 fn flow_json(flow: &Flow) -> String {

@@ -6,7 +6,7 @@ mod top;
 mod views;
 mod widgets;
 
-use crate::collector::{Collector, Snapshot};
+use crate::collector::{is_loopback, Collector, Snapshot};
 use canvas::{clip, columns, Canvas, ColorMode, Rect};
 use intel::Intel;
 use std::{
@@ -61,6 +61,20 @@ impl View {
     fn accent(self) -> canvas::Color {
         spectrum(self.index() as f32 / TABS.len() as f32 * 0.66)
     }
+}
+
+/// Everything the main loop waits for: keys and collector results.
+enum Event {
+    Key(Key),
+    /// A regular sample from the collector thread.
+    Sample(Box<Snapshot>),
+    /// The fresh baseline taken when sampling resumes after a pause.
+    Rebase(Box<Snapshot>),
+}
+
+/// Requests from the main loop to the collector thread.
+enum Control {
+    Pause(bool),
 }
 
 enum Key {
@@ -142,7 +156,7 @@ impl App {
         }
         self.intel.record(&self.snapshot);
         for (name, history) in &self.histories {
-            if name != "lo" {
+            if !is_loopback(name) {
                 self.intel.spike(name, history, self.snapshot.uptime);
             }
         }
@@ -151,7 +165,7 @@ impl App {
     fn in_scope(&self, name: &str) -> bool {
         match self.selected.as_deref() {
             Some(selected) => name == selected,
-            None => name != "lo" || self.snapshot.interfaces.len() == 1,
+            None => !is_loopback(name) || self.snapshot.interfaces.len() == 1,
         }
     }
 
@@ -170,8 +184,8 @@ impl App {
             return (name, history);
         }
         if self.snapshot.interfaces.len() == 1 {
-            if let Some(history) = self.histories.get("lo") {
-                return ("lo (loopback)", history);
+            if let Some((name, history)) = self.histories.iter().find(|(name, _)| is_loopback(name)) {
+                return (if name == "lo0" { "lo0 (loopback)" } else { "lo (loopback)" }, history);
             }
         }
         ("all links", &self.aggregate)
@@ -248,6 +262,19 @@ impl App {
             right -= cv.text_right(right, 0, "LIVE", ink(LIME).bold(), 4) + 1;
             right -= 1;
             cv.put(right, 0, '●', ink(LIME.mix(SURFACE, 0.6 * (1.0 - pulse))));
+        }
+        // Live download and upload stay in view on every tab.
+        if !matches!(self.view, View::Overview) && w >= 96 {
+            let (down, up) = self.traffic().1.back().copied().unwrap_or_default();
+            let down = format!("↓ {}", rate(down));
+            let up = format!("↑ {}", rate(up));
+            let width = columns(&down) + columns(&up) + 3;
+            if right > x + width + 24 {
+                let start = right - width - 2;
+                cv.text(start, 0, &down, ink(CYAN).bold(), columns(&down));
+                cv.text(start + columns(&down) + 3, 0, &up, ink(MAGENTA).bold(), columns(&up));
+                right = start - 1;
+            }
         }
         if x + 4 < right {
             x += cv.text(x, 0, "/ ", ink(LINE), 2);
@@ -464,7 +491,7 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
-fn input(sender: mpsc::Sender<Key>) {
+fn input(sender: mpsc::Sender<Event>) {
     let mut escape = 0;
     for byte in BufReader::new(io::stdin().lock()).bytes() {
         let Ok(byte) = byte else { break };
@@ -504,9 +531,38 @@ fn input(sender: mpsc::Sender<Key>) {
         escape = 0;
         if let Some(key) = key {
             let quit = matches!(key, Key::Quit);
-            if sender.send(key).is_err() || quit {
+            if sender.send(Event::Key(key)).is_err() || quit {
                 break;
             }
+        }
+    }
+}
+
+/// Samples on its own thread so slow system tools never stall drawing or input.
+fn sampler(mut collector: Collector, interval: Duration, interval_ms: u64, events: mpsc::Sender<Event>, control: mpsc::Receiver<Control>) {
+    let mut paused = false;
+    let mut next = Instant::now() + interval;
+    loop {
+        let wait = if paused { Duration::from_secs(3600) } else { next.saturating_duration_since(Instant::now()) };
+        match control.recv_timeout(wait) {
+            Ok(Control::Pause(pause)) => {
+                paused = pause;
+                if !paused {
+                    // Reset the rate baseline so the pause does not distort
+                    // the first sample after resuming.
+                    collector.reset_flow_baseline();
+                    if events.send(Event::Rebase(Box::new(sample(&mut collector, interval_ms)))).is_err() { break; }
+                    next = Instant::now() + interval;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if !paused => {
+                if events.send(Event::Sample(Box::new(sample(&mut collector, interval_ms)))).is_err() { break; }
+                next += interval;
+                // Fall behind gracefully instead of bursting to catch up.
+                if next < Instant::now() { next = Instant::now() + interval; }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -523,7 +579,7 @@ fn report(snapshot: &Snapshot) {
     println!("Monet · {} · {} sockets", clip(&snapshot.hostname, 128), snapshot.connection_count);
     println!("↓ {}   ↑ {}   (all links except loopback)", rate(rx), rate(tx));
     for link in &snapshot.interfaces {
-        let state = if link.name == "lo" { "loopback" } else if link.state.is_empty() { "unknown" } else { &link.state };
+        let state = if is_loopback(&link.name) { "loopback" } else if link.state.is_empty() { "unknown" } else { &link.state };
         println!();
         println!("{}  ·  {state}", clip(&link.name, 64));
         println!("  ↓ {}   ↑ {}", rate(link.rx_rate), rate(link.tx_rate));
@@ -549,10 +605,12 @@ pub fn run(mut collector: Collector, interval_ms: u64, color: bool, motion: bool
     let colors = ColorMode::detect(color);
     let _terminal = Terminal::enter()?;
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || input(sender));
+    let input_sender = sender.clone();
+    thread::spawn(move || input(input_sender));
     let mut app = App::new(sample(&mut collector, interval_ms), interval, colors);
     app.motion = motion;
-    let mut next_sample = Instant::now() + interval;
+    let (control, control_receiver) = mpsc::channel();
+    thread::spawn(move || sampler(collector, interval, interval_ms, sender, control_receiver));
     let mut next_frame = Instant::now() + MOTION_FRAME;
     let mut size = terminal_size();
     let mut dirty = true;
@@ -565,12 +623,6 @@ pub fn run(mut collector: Collector, interval_ms: u64, color: bool, motion: bool
         let new_size = terminal_size();
         if new_size != size {
             size = new_size;
-            dirty = true;
-        }
-        if !app.paused && Instant::now() >= next_sample {
-            app.snapshot = sample(&mut collector, interval_ms);
-            app.record();
-            next_sample = Instant::now() + interval;
             dirty = true;
         }
         if app.animating() && Instant::now() >= next_frame {
@@ -593,15 +645,24 @@ pub fn run(mut collector: Collector, interval_ms: u64, color: bool, motion: bool
         }
 
         let mut timeout = POLL;
-        if !app.paused {
-            timeout = timeout.min(next_sample.saturating_duration_since(Instant::now()));
-        }
         if app.animating() {
             timeout = timeout.min(next_frame.saturating_duration_since(Instant::now()));
         }
         let key = match receiver.recv_timeout(timeout) {
-            Ok(Key::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(key) => key,
+            Ok(Event::Sample(snapshot)) => {
+                if !app.paused {
+                    app.snapshot = *snapshot;
+                    app.record();
+                    dirty = true;
+                }
+                continue;
+            }
+            Ok(Event::Rebase(snapshot)) => {
+                app.intel.rebase(&snapshot);
+                continue;
+            }
+            Ok(Event::Key(Key::Quit)) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Event::Key(key)) => key,
             Err(RecvTimeoutError::Timeout) => continue,
         };
         dirty = true;
@@ -614,14 +675,7 @@ pub fn run(mut collector: Collector, interval_ms: u64, color: bool, motion: bool
             Key::Help => app.help = !app.help,
             Key::Pause => {
                 app.paused = !app.paused;
-                if !app.paused {
-                    // Reset the rate baseline so the pause does not distort
-                    // the first sample after resuming.
-                    collector.reset_flow_baseline();
-                    let baseline = collector.sample();
-                    app.intel.rebase(&baseline);
-                    next_sample = Instant::now() + interval;
-                }
+                let _ = control.send(Control::Pause(app.paused));
             }
             Key::View(view) => {
                 app.view = view;

@@ -11,7 +11,18 @@ Debian packages are in [`releases/`](releases/):
 
 Verify downloads with `cd releases && sha256sum -c SHA256SUMS`, then install with `sudo apt install ./monet-0.3.0-linux-x86_64.deb` (use the `aarch64` file on ARM64).
 
-Monet also has a macOS collector in the source tree. On macOS it reads interface counters and socket tables through the system `netstat` and `ifconfig` commands. Per-connection TCP byte counters are currently available on Linux only. No macOS packages are published. Build the macOS targets on a Mac with `cargo build --release --target aarch64-apple-darwin` or `cargo build --release --target x86_64-apple-darwin`.
+### macOS
+
+Monet runs natively on macOS (Apple Silicon and Intel). No packages are published, so build it from source:
+
+```sh
+brew install rust          # or install rustup from https://rustup.rs
+./scripts/build.sh
+./monet
+sudo ln -sf "$PWD/monet" /usr/local/bin/monet   # optional: run `monet` from anywhere; survives rebuilds
+```
+
+On macOS, Monet gets per-connection bytes, round-trip times, retransmit counts and owning processes from `nettop`. It reads interface counters from `netstat -ibdn` and link details from `ifconfig -a`. Processes are shown by app name, so browser and Electron helper processes are counted under their app (for example, *Google Chrome*). Flows include TCP and QUIC connections. The download and upload headline counts only the interfaces that carry the default gateway route (an unscoped one when present), which keeps bridges and most VPN setups from counting the same traffic twice. Idle tunnels and peer-to-peer links are hidden. macOS may hide hardware (MAC) addresses from Monet, in which case those fields stay blank. The kernel-wide TCP counters in `netstat -s` read zero on macOS, so retransmits come from `nettop`'s per-connection counter.
 
 Build and run with Rust 1.74 or newer:
 
